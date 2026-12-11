@@ -6,6 +6,16 @@ from collections import OrderedDict
 
 from . import make_model_asynchronous, make_model_synchronous
 
+def _gpu_memory_mesurement():
+    torch.cuda.synchronize()
+
+    mib = 1024**2
+
+    return {
+        "allocated": torch.cuda.memory_allocated() / mib,
+        "reserved": torch.cuda.memory_reserved() / mib,
+        "peak": torch.cuda.max_memory_allocated() / mib
+    }
 
 def split_data(data: Data, index: int)->Tuple[Data, Data]:
     kwargs = dict(time_window=data.time_window, width=data.width, height=data.height)
@@ -81,13 +91,15 @@ def denorm(data):
 
 def evaluate_flops(model: torch.nn.Module, batch: Data, dense=False,
                    check_consistency=False,
-                   return_all_samples=False) -> OrderedDict:
+                   return_all_samples=False, batch_size = 1) -> OrderedDict:
 
     flops_per_layer_batch = []
+    gpu_mem_allocated = []
+    gpu_mem_peak = []
 
     # for loop over batch
     for i, data in enumerate(batch.to_data_list()):
-        events_initial, events_new = split_data(data, -1)
+        events_initial, events_new = split_data(data, -batch_size)
 
         events_initial = Batch.from_data_list([events_initial])
         events_new = Batch.from_data_list([events_new])
@@ -112,7 +124,14 @@ def evaluate_flops(model: torch.nn.Module, batch: Data, dense=False,
 
         try:
             with torch.no_grad():
+
+                before_forward = _gpu_memory_mesurement()
                 model.forward(events_initial, reset=True, return_targets=False)
+                after_forward = _gpu_memory_mesurement()
+
+                gpu_mem_allocated.append(after_forward["allocated"] - before_forward["allocated"])
+                gpu_mem_peak.append(max(before_forward['peak'], after_forward['peak']))
+
                 model.forward(events_new, reset=False, return_targets=False)
 
         except Exception as e:
@@ -158,7 +177,11 @@ def evaluate_flops(model: torch.nn.Module, batch: Data, dense=False,
     # global average
     flops_per_layer = _merge_list_flops(flops_per_layer_batch)
 
-    output = {"flops_per_layer": flops_per_layer, "total_flops": sum(flops_per_layer.values())}
+    output = {"flops_per_layer": flops_per_layer,
+              "total_flops": sum(flops_per_layer.values()),
+              "mem_allocated_batch": sum(gpu_mem_allocated)/len(gpu_mem_allocated),
+              "mem_peak_batch": max(gpu_mem_peak)}
+    
     if return_all_samples:
         output['flops_per_layer_batch'] = flops_per_layer_batch
 
